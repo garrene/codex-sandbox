@@ -1,0 +1,17 @@
+
+profit_ticker,multiplier,quote_currency,margin_per_contract_brl_approx,tick_size,needs_fx_usd
+BGIFUT,330.0,BRL,3500,0.05,False
+BITFUT,0.01,BRL,50,20.0,False
+CCMFUT,450.0,BRL,2000,0.01,False
+DAPFUT,25.0,BRL,1000,5e-05,False
+DI1FUT,1.0,BRL,1000,0.001,False
+EUPFUT,50.0,BRL,750,0.1,False
+GBRFUT,35.0,BRL,750,0.1,False
+ICFFUT,100.0,USD,2500,0.05,True
+JAPFUT,50.0,BRL,500,0.1,False
+PETRPFUT,1.0,BRL,200,0.01,False
+SJCFUT,450.0,USD,1500,0.01,True
+VALEOFUT,1.0,BRL,200,0.01,False
+WDOFUT,10.0,BRL,150,0.5,False
+WINFUT,0.2,BRL,100,5.0,False
+WSPFUT,2.5,USD,300,0.25,True

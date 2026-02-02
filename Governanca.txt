@@ -1,0 +1,399 @@
+1) Documento Único — Governança v1.9
+
+Projeto: Estratégia quantitativa Long/Short com XGBoost em 2 estágios (Vol → Direção), seleção de 3 ativos operáveis por skill do modelo, dados semanais, séries contínuas back-adjusted do Nelogica (Profit).
+Timezone/Calendário: semanal; coluna Date = abertura da semana; Close da linha = fechamento da semana (sexta).
+
+0) Objetivo e princípio operacional
+
+Objetivo: Construir um pipeline reproduzível para:
+
+prever volatilidade da próxima semana via XGBoost (Estágio A)
+
+usar essa previsão como insumo para classificar UP/DOWN/FLAT da próxima semana (Estágio B)
+
+operar somente 3 ativos (conjunto operável) selecionados por skill histórico do modelo (direção 60% + vol 40%), com regra anti-churn (histerese)
+
+Não-negociáveis:
+
+Sem leakage (nada usa dados de t+1 para decidir em t).
+
+Walk-forward temporal (sem embaralhar).
+
+Logs completos + checagens automáticas de sanidade.
+
+Separar “skill preditivo” de “PnL” (seleção de ativos por skill; PnL como validação econômica posterior).
+
+1) Dados de entrada
+1.1 OHLC semanal dos ativos
+
+Arquivo: OHLC.xlsx
+
+Cada aba = um ativo
+
+Colunas: Date, Open, High, Low, Close
+
+Date = abertura da semana (timestamp do período)
+
+OHLC representa a semana inteira iniciada em Date
+
+1.2 FX (taxa de câmbio) semanal
+
+Arquivo: Taxadecambio.xlsx (caminho: /mnt/data/Taxadecambio.xlsx)
+
+Aba DOLPT: OHLC semanal USD/BRL (PTAX)
+
+Aba JPYBRL: OHLC semanal JPY/BRL
+
+Mesma convenção: Date = abertura da semana; Close = fechamento da semana
+
+Uso de FX (oficial do backtest):
+
+FX_USD[t] = Close_DOLPT[t]
+
+FX_JPY[t] = Close_JPYBRL[t] (diagnóstico; não obrigatório para JAPFUT)
+
+1.3 Universo inicial (15 ativos — tickers Profit)
+
+BGIFUT; BITFUT; CCMFUT; DAPFUT; DI1FUT; EUPFUT; GBRFUT; ICFFUT; JAPFUT; PETRPFUT; SJCFUT; VALEOFUT; WDOFUT; WINFUT; WSPFUT
+
+1.4 Tabela de especificações do contrato (obrigatória no código)
+
+Criar contract_specs (pode ser dict no notebook ou CSV) com campos mínimos por ativo:
+
+profit_ticker
+
+multiplier (valor por ponto / por unidade de preço; em BRL ou USD)
+
+quote_currency (BRL ou USD)
+
+margin_per_contract_brl_approx (aproximação inicial; atualizável)
+
+tick_size (opcional nesta versão; útil para auditoria)
+
+needs_fx_usd (bool)
+
+Regra de conversão:
+
+se quote_currency == USD ⇒ multiplicar valores monetários por FX_USD[t] para obter BRL
+
+2) Convenção temporal (sem ambiguidade)
+2.1 Retorno semanal observado
+
+Usar log-return:
+
+ret[t] = ln(Close[t] / Close[t-1])
+
+2.2 Decisão e execução
+
+Rebalance: no Close da semana t
+
+Posição definida em t vale para capturar o retorno de t → t+1
+
+3) Volatilidade oficial (GK) e anualização
+3.1 Estimador Garman–Klass (semanal)
+
+Defina:
+
+o = ln(Open[t]), h = ln(High[t]), l = ln(Low[t]), c = ln(Close[t])
+
+u = h - o, d = l - o, r = c - o
+
+Variância semanal:
+
+var_gk_week[t] = 0.5*(u - d)^2 - (2*ln(2) - 1)*r^2
+
+Clamp:
+
+var_gk_week[t] = max(var_gk_week[t], 0)
+
+Vol semanal (retorno):
+
+sigma_proxy_week[t] = sqrt(var_gk_week[t])
+
+Anualização (regra oficial):
+
+sigma_proxy_ann[t] = sigma_proxy_week[t] * sqrt(52)
+
+4) Estágio A — XGBoost-Vol (alvo = log-vol anualizada)
+4.1 Target (label)
+
+sigma_next_ann[t] = sigma_proxy_ann[t+1]
+
+y_vol[t] = log(sigma_next_ann[t])
+
+4.2 Modelo
+
+XGBoost regressão (objetivo apropriado para regressão)
+
+Output:
+
+yhat_vol[t] = log(sigma_hat_next_ann[t])
+
+sigma_hat_next_ann[t] = exp(yhat_vol[t])
+
+sigma_hat_next_week[t] = sigma_hat_next_ann[t] / sqrt(52) (uso em sizing/labels)
+
+4.3 Baseline oficial de vol (V2 — HAR simples 1/4/13)
+
+sigma_base_next_ann[t] = mean( sigma_proxy_ann[t], mean(sigma_proxy_ann[t-3:t]), mean(sigma_proxy_ann[t-12:t]) )
+
+comparar em log-vol:
+
+err_model = MAE( log(sigma_next_ann) - log(sigma_hat_next_ann) )
+
+err_base = MAE( log(sigma_next_ann) - log(sigma_base_next_ann) )
+
+IMPR_vol = 1 - err_model/err_base
+
+Diagnósticos (não entram no score):
+
+V1 persistência: sigma_proxy_ann[t]
+
+V3 EWMA: EWMA(sigma_proxy_ann, λ=0.94)
+
+5) Estágio B — XGBoost-Direção (3 classes)
+5.1 Label com zona morta (k = 0,5)
+
+Defina retorno futuro:
+
+ret_next[t] = ln(Close[t+1] / Close[t])
+
+Usar σ semanal prevista:
+
+UP se ret_next[t] > +0.5 * sigma_hat_next_week[t]
+
+DOWN se ret_next[t] < -0.5 * sigma_hat_next_week[t]
+
+senão FLAT
+
+5.2 Modelo
+
+XGBoost multi-classe (softprob)
+
+Output por ativo-semana:
+
+p_up, p_down, p_flat
+
+5.3 Regra de decisão (threshold fixo T=0,55)
+
+Se max(p_up, p_down) < 0.55 ⇒ ação = FLAT
+
+Senão:
+
+se p_up > p_down ⇒ BUY
+
+se p_down > p_up ⇒ SELL
+
+6) Features — regra global M2, 100% normalizadas (sem asset_id, sem buckets)
+
+Importante: não usar ticker/bucket como feature. Ticker pode existir apenas para indexar relatórios.
+
+6.1 Normalização (princípio)
+
+Todas as features devem ser comparáveis entre ativos. Preferir features em:
+
+retornos (log)
+
+escalas “risk-adjusted” (divididas por σ proxy ou σ prevista)
+
+6.2 Features candidatas (v1.x)
+
+Base (todas usando só passado):
+
+Retornos lags: ret[t-1], ret[t-2], ret[t-4], ret[t-8], ret[t-13]
+
+Retornos acumulados: soma dos últimos 4/13/26 (ou retorno composto)
+
+Magnitude: |ret|, ret^2
+
+Candle/range:
+
+range = ln(High/Low)
+
+body = |ln(Close/Open)|
+
+sombras superior/inferior (em log)
+
+Vol proxies e regimes:
+
+sigma_proxy_ann e suas médias/variações
+
+delta_sigma, %delta_sigma
+
+z-score de log(sigma_proxy_ann)
+
+Normalização obrigatória:
+
+Em Estágio A (ainda sem σ prevista): normalizar por sigma_proxy_week (ou sigma_proxy_ann, consistente)
+
+Em Estágio B: pode usar sigma_hat_next_week[t] (OOS) para normalizar:
+
+ret_norm = ret / sigma_proxy_week (ou / sigma_hat_next_week quando fizer sentido)
+
+range_norm = range / sigma_proxy_week etc.
+
+7) Walk-forward / Treino fora da amostra (sem leakage)
+7.1 Warm-up mínimo
+
+começar apenas após 52 semanas de histórico por ativo
+
+7.2 Ordem correta em cada semana t (pipeline)
+
+montar dataset até t (features de ≤ t)
+
+treinar Estágio A com dados ≤ t e prever sigma_hat_next para t
+
+guardar sigma_hat_next como feature OOS
+
+montar dataset direcional até t usando apenas sigma_hat_next que já existia
+
+treinar Estágio B com dados ≤ t e prever probas para t
+
+gerar ação/sizing em t para aplicar na semana t+1
+
+8) Sizing, execução e custos
+8.1 Sizing (1% do capital por 1σ semanal)
+
+risk_budget = 0.01 * capital[t]
+
+price_ref = Close[t]
+
+sigma_week = sigma_hat_next_week[t]
+
+Risco por contrato (BRL):
+
+risk_per_contract = sigma_week * price_ref * multiplier
+
+se ativo em USD: risk_per_contract *= FX_USD[t]
+
+Contratos alvo:
+
+contracts_raw = risk_budget / risk_per_contract
+
+contracts_target = floor(contracts_raw)
+
+se < 1 ⇒ força FLAT
+
+8.2 Cap de margem total (portfólio)
+
+Restrição:
+
+sum_i(|contracts_i| * margin_per_contract_i) <= 0.80 * capital[t]
+
+Se estourar:
+
+scale = (0.80 * capital) / margin_total
+
+contracts_i = floor(contracts_i * scale) (preservar sinal/direção)
+
+8.3 Resize semanal (S1) e reversão direta (R1)
+
+Resize: recalcula contratos toda semana mesmo se continuar BUY/SELL
+
+Flip (BUY ↔ SELL) permitido no rebalance
+
+8.4 Custos (0,05% do notional negociado)
+
+No rebalance:
+
+delta = contracts_new - contracts_old
+
+notional_trade = abs(delta) * Close[t] * multiplier
+
+se USD-quoted: notional_trade *= FX_USD[t]
+
+cost = 0.0005 * notional_trade
+
+9) Seleção de 3 ativos operáveis por skill (não muda semanalmente)
+
+Você treina e avalia todos os 15 ativos, mas opera apenas 3.
+
+9.1 Janela e estabilidade
+
+janela rolling: W = 52
+
+histerese: K = 8 semanas consecutivas para entrar/sair
+
+elegibilidade:
+
+N_min = 52 previsões OOS na janela
+
+count(UP)+count(DOWN) >= 8 na janela (para direção)
+
+regra de inelegibilidade: Ehold (score congela)
+
+9.2 Skill Direção (S1 + S3)
+
+métrica base: LogLoss multi-classe em OOS
+
+baseline: probabilidades = frequências históricas de classes do próprio ativo (estimadas só com passado)
+
+IMPR_dir = 1 - (LL_dir_model / LL_dir_base)
+
+9.3 Skill Vol (S3)
+
+em log-vol anualizada, MAE:
+
+ERR_model = MAE(log(sigma_next_ann) - log(sigma_hat_next_ann))
+
+ERR_base = MAE(log(sigma_next_ann) - log(sigma_base_next_ann))
+
+IMPR_vol = 1 - ERR_model/ERR_base
+
+baseline oficial: V2 HAR simples 1/4/13
+
+9.4 Score combinado e ranking
+
+S = 0.60 * IMPR_dir + 0.40 * IMPR_vol
+
+ranking por S (desempate: maior IMPR_dir, depois menor LL_dir_model)
+
+9.5 Política de troca do conjunto operável (3 ativos)
+
+manter conjunto atual
+
+um novo ativo só entra se ficar Top-3 por K=8 semanas seguidas
+
+um ativo só sai se ficar fora do Top-3 por K=8 semanas seguidas
+
+Resultado: conjunto operável é estável e muda raramente.
+
+10) Relatórios e auditoria obrigatórios (outputs do notebook)
+
+O notebook deve salvar/printar:
+
+10.1 Dataset auditável
+
+contagem de linhas por ativo
+
+checagem de datas alinhadas
+
+checagem de NaNs / forward fill em FX
+
+10.2 Vol-model
+
+métricas globais e por ativo: MAE(log-vol), IMPR_vol (vs baseline V2)
+
+diagnósticos vs V1 e V3
+
+10.3 Direção-model
+
+logloss global e por ativo
+
+IMPR_dir por ativo
+
+matriz de confusão global (opcional) e distribuição de classes
+
+10.4 Seleção de ativos
+
+score S, IMPR_dir, IMPR_vol por ativo (com flag eligible/frozen)
+
+histórico do conjunto operável ao longo do tempo
+
+10.5 Trading/PnL
+
+curva equity global (BRL)
+
+métricas: retorno, vol, Sharpe, MDD, turnover, custos
+
+por ativo (dos operáveis): contribuição de PnL, nº trades, custos, drawdowns
